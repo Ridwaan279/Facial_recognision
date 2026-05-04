@@ -1,0 +1,876 @@
+import tkinter as tk
+import serial
+import os
+import shutil
+from tkinter import messagebox
+import threading
+import cv2
+from PIL import Image, ImageTk
+import time
+
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+from deepface import DeepFace
+
+# ── Serial config ──────────────────────────
+PORT  = "COM5"
+BAUD  = 9600
+
+State = "Disarmed"
+
+CMD_ALARM    = "Hello"
+CMD_SETTING1 = "SETTING_1"
+CMD_SETTING2 = "SETTING_2"
+CMD_SETTING3 = "SETTING_3"
+CMD_SETTING4 = "SETTING_4"
+
+DefaultDelay = 30
+IncreaseDelay = 60
+Delay = DefaultDelay
+
+
+FACE_DATABASE = "face_database"
+MAINTENANCE_PIN = "1234"
+MAIN_PIN = "4321"
+
+
+# Messages to send to Arduino
+# Maintenance
+DelayIncreaseMessage = "Increase Delay to 1min"
+DelayDecreaseMessage = "Decrease Delay to 30s"
+Buzzer_test_message = "BUZZER_TEST"
+
+
+# Accessibility colours
+default_colour_bg = "#000000"
+default_colour_text = "#FFFFFF"
+accessibility_colour_bg = "#FFFFFF"
+accessibility_colour_text = "#000000"
+colour_bg = default_colour_bg
+colour_text = default_colour_text
+
+default_title_size = 32
+default_button_size = 14
+default_status_size = 10
+accessibility_title_size = 40
+accessibility_button_size = 18
+accessibility_status_size = 12
+
+title_size = default_title_size
+button_size = default_button_size
+status_size = default_status_size
+
+# ── Face recognition shared state ─────────
+fr_lock = threading.Lock()
+fr_frame_to_analyse = None
+fr_current_label = "Scanning..."
+fr_running = False
+fr_video_capture = None
+fr_recognition_thread = None
+
+
+def get_serial():
+    try:
+        return serial.Serial(PORT, BAUD, timeout=1)
+    except serial.SerialException:
+        return None
+
+
+def send_command(cmd: str):
+    ser = get_serial()
+    if ser:
+        ser.write((cmd + "\n").encode("utf-8"))
+        ser.close()
+        status_var.set(f"Session State:\nSent: {cmd}")
+    else:
+        status_var.set(f"Session State:\nERROR — could not open {PORT}")
+
+
+def toggle_mode():
+    global colour_bg, colour_text
+    if colour_bg == default_colour_bg:
+        colour_bg = accessibility_colour_bg
+        colour_text = accessibility_colour_text
+        colour_btn.configure(text="Switch to Dark Mode")
+    else:
+        colour_bg = default_colour_bg
+        colour_text = default_colour_text
+        colour_btn.configure(text="Switch to Light Mode")
+
+    root.configure(bg=colour_bg)
+    all_frames = [main_frame, settings_frame, accessibility_frame,
+                  face_settings_frame, face_capture_frame, face_remove_frame,
+                  maintenance_pin_frame, maintenance_settings_frame,
+                  change_password_pin_frame, change_password_settings_frame,
+                  activate_alarm_frame, pin_authentication, face_recognition,
+                  main2_frame]
+    for frame in all_frames:
+        frame.configure(bg=colour_bg)
+        for widget in frame.winfo_children():
+            if isinstance(widget, tk.Entry):
+                continue
+            try:
+                widget.configure(bg=colour_bg, fg=colour_text)
+            except tk.TclError:
+                pass
+
+
+def toggle_text_size():
+    global title_size, button_size, status_size
+    if title_size == default_title_size:
+        title_size = accessibility_title_size
+        button_size = accessibility_button_size
+        status_size = accessibility_status_size
+        size_btn.configure(text="Decrease Text Size")
+    else:
+        title_size = default_title_size
+        button_size = default_button_size
+        status_size = default_status_size
+        size_btn.configure(text="Increase Text Size")
+
+    all_frames = [main_frame, settings_frame, accessibility_frame,
+                  face_settings_frame, face_capture_frame, face_remove_frame,
+                  maintenance_pin_frame, maintenance_settings_frame,
+                  change_password_pin_frame, change_password_settings_frame,
+                  activate_alarm_frame, pin_authentication, face_recognition,
+                  main2_frame]
+    for frame in all_frames:
+        for widget in frame.winfo_children():
+            try:
+                current_font = str(widget.cget("font"))
+                if "bold" in current_font:
+                    widget.configure(font=("Arial", title_size, "bold"))
+                else:
+                    widget.configure(font=("Arial", button_size))
+            except tk.TclError:
+                pass
+
+
+def toggle_delay():
+    global Delay
+    if Delay == DefaultDelay:
+        send_command(DelayIncreaseMessage)
+        delay_btn.configure(text="Decrease Delay to 30s")
+        Delay = IncreaseDelay
+    else:
+        send_command(DelayDecreaseMessage)
+        delay_btn.configure(text="Increase Delay to 1min")
+        Delay = DefaultDelay
+
+
+# ── Face Recognition logic ─────────────────
+def fr_recognition_worker():
+    """Background thread: runs DeepFace on frames grabbed from the camera."""
+    global fr_current_label, fr_frame_to_analyse
+    while fr_running:
+        with fr_lock:
+            if fr_frame_to_analyse is None:
+                continue
+            frame = fr_frame_to_analyse.copy()
+        try:
+            result = DeepFace.find(
+                img_path=frame,
+                db_path=FACE_DATABASE + "/",
+                model_name="Facenet",
+                detector_backend="retinaface",
+                silent=True,
+                enforce_detection=False
+            )
+            if len(result) > 0 and len(result[0]) > 0:
+                match = result[0].iloc[0]['identity']
+                with fr_lock:
+                    fr_current_label = os.path.basename(os.path.dirname(match))
+            else:
+                with fr_lock:
+                    fr_current_label = "Unknown"
+        except Exception:
+            with fr_lock:
+                fr_current_label = "No face detected"
+
+
+def start_face_recognition():
+    """Start camera capture and recognition thread."""
+    global fr_running, fr_video_capture, fr_recognition_thread, fr_current_label, fr_frame_to_analyse
+    fr_running = True
+    fr_current_label = "Scanning..."
+    fr_frame_to_analyse = None
+    fr_video_capture = cv2.VideoCapture(0)
+    fr_recognition_thread = threading.Thread(target=fr_recognition_worker, daemon=True)
+    fr_recognition_thread.start()
+    update_camera_feed.count = 0
+    update_camera_feed.start_time = time.time()
+    update_camera_feed()
+
+def stop_face_recognition():
+    """Stop camera and recognition thread cleanly."""
+    global fr_running, fr_video_capture
+    fr_running = False
+    if fr_video_capture:
+        fr_video_capture.release()
+        fr_video_capture = None
+
+
+def update_camera_feed():
+    global fr_frame_to_analyse
+
+    if not fr_running:
+        return
+
+    # ── Timeout check ──────────────────────
+    elapsed = time.time() - getattr(update_camera_feed, 'start_time', time.time())
+    if elapsed >= 20:
+        stop_face_recognition()
+        status_var.set("Session State:\nFace not recognised. Please try again.")
+        fr_status_label.configure(text="No match found. Returning...")
+        root.after(2000, show_activate_alarm)  # wait 2s then go back
+        return
+    else:
+        fr_status_label.configure(text="Starting Camera...")
+    # ──────────────────────────────────────
+
+    ret, frame = fr_video_capture.read()
+    if ret:
+        update_camera_feed.count = getattr(update_camera_feed, 'count', 0) + 1
+        if update_camera_feed.count % 5 == 0:
+            with fr_lock:
+                fr_frame_to_analyse = frame.copy()
+
+        with fr_lock:
+            label = fr_current_label
+
+        # Show countdown on screen
+        remaining = max(0, 20 - int(elapsed))
+        colour = (0, 255, 0) if label not in ("Unknown", "No face detected", "Scanning...") else (0, 0, 255)
+        cv2.putText(frame, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, colour, 2)
+        cv2.putText(frame, f"Timeout in: {remaining}s", (20, 80),  # ← countdown overlay
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+        img = img.resize((560, 380))
+        imgtk = ImageTk.PhotoImage(image=img)
+        fr_camera_label.imgtk = imgtk
+        fr_camera_label.configure(image=imgtk)
+
+        if label not in ("Unknown", "No face detected", "Scanning..."):
+            handle_face_recognition_success(label)
+            return
+
+    if fr_running:
+        root.after(30, update_camera_feed)
+
+
+
+def handle_face_recognition_success(name: str):
+    """Called when a known face is recognised."""
+    global State
+    stop_face_recognition()
+    if State == "Disarmed":
+        State = "Armed"
+        status_var.set(f"Session State:\nArmed via face: {name}")
+        fr_status_label.configure(text=f"✓ Welcome, {name}! Arming...")
+        ##### Here send serial message to activate alarm #####
+    else:
+        State = "Disarmed"
+        status_var.set(f"Session State:\nDisarmed via face: {name}")
+        fr_status_label.configure(text=f"✓ Welcome, {name}! Disarming...")
+        ##### Here send serial message to disactivate alarm #####
+
+    next_page = show_main2 if State == "Armed" else show_main
+    root.after(2000, next_page)  # ← 2 second delay before navigating
+
+
+# ── Face Capture logic ─────────────────────
+fc_running = False
+fc_video_capture = None
+fc_photo_count = 0
+TOTAL_PHOTOS = 3
+PHOTO_INTERVAL = 5  # seconds between captures
+
+
+def start_face_capture():
+    global fc_running, fc_video_capture, fc_photo_count
+
+    name = capture_name_var.get().strip()
+    if not name:
+        capture_name_error_var.set("Please enter a name first.")
+        return
+    capture_name_error_var.set("")
+
+    save_path = os.path.join(FACE_DATABASE, name)
+    os.makedirs(save_path, exist_ok=True)
+
+    fc_running = True
+    fc_photo_count = 0
+    fc_video_capture = cv2.VideoCapture(0)
+
+    fc_startup_countdown(save_path, time.time() + 10)  # ← 10 second startup delay
+
+def fc_startup_countdown(save_path: str, end_time: float):
+    """Shows a live countdown before the first photo."""
+    if not fc_running:
+        return
+
+    remaining = end_time - time.time()
+    ret, frame = fc_video_capture.read()
+    if ret:
+        secs_left = max(1, int(remaining) + 1)
+        cv2.putText(frame, f"Starting in {secs_left}s — Position your face!",
+                    (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        _fc_show_frame(frame)
+        fc_status_label.configure(text=f"Get ready! Starting in {secs_left}s...")
+
+    if remaining > 0:
+        root.after(30, lambda: fc_startup_countdown(save_path, end_time))
+    else:
+        fc_capture_next(save_path)
+
+
+def fc_capture_next(save_path: str):
+    """Kicks off the preview countdown before each photo."""
+    global fc_photo_count
+    if not fc_running:
+        return
+    if fc_photo_count >= TOTAL_PHOTOS:
+        fc_finish(save_path)
+        return
+    fc_preview(save_path, time.time() + 2)
+
+
+def fc_preview(save_path: str, end_time: float):
+    """Shows a 2-second live preview before snapping the photo."""
+    if not fc_running:
+        return
+
+    remaining = end_time - time.time()
+    ret, frame = fc_video_capture.read()
+    if ret:
+        cv2.putText(frame,
+                    f"Photo {fc_photo_count + 1}/{TOTAL_PHOTOS} — Get ready!",
+                    (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+        _fc_show_frame(frame)
+
+    if remaining > 0:
+        root.after(30, lambda: fc_preview(save_path, end_time))
+    else:
+        fc_snap(save_path)
+
+
+def fc_snap(save_path: str):
+    """Takes the photo, saves it, shows confirmation for 1 second."""
+    global fc_photo_count
+    if not fc_running:
+        return
+
+    ret, frame = fc_video_capture.read()
+    if ret:
+        fc_photo_count += 1
+        filename = os.path.join(save_path, f"photo_{fc_photo_count}.jpg")
+        cv2.imwrite(filename, frame)
+        fc_status_label.configure(text=f"✓ Saved photo {fc_photo_count} of {TOTAL_PHOTOS}")
+        status_var.set(f"Session State:\nSaved: {filename}")
+
+        # Show saved confirmation on frame for 1 second
+        confirm_end = time.time() + 1
+        fc_confirm(save_path, frame, confirm_end)
+    else:
+        fc_status_label.configure(text="Error: could not capture frame.")
+        root.after(1000, lambda: fc_capture_next(save_path))
+
+
+def fc_confirm(save_path: str, frame, end_time: float):
+    """Displays the saved confirmation overlay for 1 second."""
+    if not fc_running:
+        return
+
+    remaining = end_time - time.time()
+    display = frame.copy()
+    cv2.putText(display, f"Saved photo_{fc_photo_count}.jpg!",
+                (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 200, 255), 2)
+    _fc_show_frame(display)
+
+    if remaining > 0:
+        root.after(30, lambda: fc_confirm(save_path, frame, end_time))
+    else:
+        # If more photos remain, show interval countdown; otherwise finish
+        if fc_photo_count < TOTAL_PHOTOS:
+            fc_interval(save_path, time.time() + PHOTO_INTERVAL)
+        else:
+            fc_finish(save_path)
+
+
+def fc_interval(save_path: str, end_time: float):
+    """Shows a countdown between photos."""
+    if not fc_running:
+        return
+
+    remaining = end_time - time.time()
+    ret, frame = fc_video_capture.read()
+    if ret:
+        secs_left = max(1, int(remaining) + 1)
+        cv2.putText(frame, f"Next photo in {secs_left}s...",
+                    (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0), 2)
+        _fc_show_frame(frame)
+
+    if remaining > 0:
+        root.after(30, lambda: fc_interval(save_path, end_time))
+    else:
+        fc_capture_next(save_path)
+
+
+def fc_finish(save_path: str):
+    """Called when all photos have been taken."""
+    global fc_running
+    fc_running = False
+    if fc_video_capture:
+        fc_video_capture.release()
+    fc_status_label.configure(text=f"✓ Done! {TOTAL_PHOTOS} photos saved.")
+    status_var.set(f"Session State:\nFace '{os.path.basename(save_path)}' added.")
+    capture_name_var.set("")
+    fc_camera_label.configure(image="")
+    root.after(2000, show_face_settings)
+
+
+def _fc_show_frame(frame):
+    """Helper to convert an OpenCV frame and display it in fc_camera_label."""
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    img = Image.fromarray(rgb)
+    img = img.resize((400, 280))
+    imgtk = ImageTk.PhotoImage(image=img)
+    fc_camera_label.imgtk = imgtk
+    fc_camera_label.configure(image=imgtk)
+
+
+
+# ── Page switching ─────────────────────────
+def show_main():
+    for f in [settings_frame, activate_alarm_frame, pin_authentication,
+              face_recognition, main2_frame]:
+        f.pack_forget()
+    main_frame.pack(expand=True)
+
+
+def show_main2():
+    for f in [settings_frame, activate_alarm_frame, pin_authentication,
+              face_recognition, main_frame]:
+        f.pack_forget()
+    main2_frame.pack(expand=True)
+
+
+def show_settings():
+    for f in [main_frame, main2_frame, accessibility_frame, face_settings_frame,
+              maintenance_pin_frame, maintenance_settings_frame,
+              change_password_pin_frame, change_password_settings_frame]:
+        f.pack_forget()
+    settings_frame.pack(expand=True)
+
+
+def show_accessibility():
+    settings_frame.pack_forget()
+    accessibility_frame.pack(expand=True)
+
+
+def show_face_settings():
+    for f in [settings_frame, face_capture_frame, face_remove_frame]:
+        f.pack_forget()
+    face_settings_frame.pack(expand=True)
+
+
+def show_face_capture():
+    face_settings_frame.pack_forget()
+    capture_name_var.set("")
+    capture_name_error_var.set("")
+    fc_status_label.configure(text="")
+    fc_camera_label.configure(image="")
+    face_capture_frame.pack(expand=True)
+
+
+
+def show_face_remove():
+    face_settings_frame.pack_forget()
+    for widget in face_remove_scroll_frame.winfo_children():
+        widget.destroy()
+
+    if os.path.isdir(FACE_DATABASE):
+        subfolders = [f for f in os.listdir(FACE_DATABASE)
+                      if os.path.isdir(os.path.join(FACE_DATABASE, f))]
+    else:
+        subfolders = []
+
+    if subfolders:
+        for name in sorted(subfolders):
+            tk.Button(face_remove_scroll_frame, text=name,
+                      font=("Arial", button_size), width=22, pady=6,
+                      bg="#8B0000", fg="#FFFFFF", activebackground="#FF4444",
+                      command=lambda n=name: delete_face_folder(n)).pack(pady=4)
+    else:
+        tk.Label(face_remove_scroll_frame, text="No faces found in database.",
+                 font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=10)
+
+    face_remove_frame.pack(expand=True)
+
+
+def delete_face_folder(name: str):
+    folder_path = os.path.join(FACE_DATABASE, name)
+    confirmed = messagebox.askyesno("Confirm Delete",
+                                    f"Are you sure you want to remove '{name}'?\nThis cannot be undone.")
+    if confirmed:
+        try:
+            shutil.rmtree(folder_path)
+            show_face_remove()
+        except Exception as e:
+            status_var.set(f"Session State: ERROR — {e}")
+
+
+def show_maintenance_pin():
+    settings_frame.pack_forget()
+    pin_var.set("")
+    pin_error_var.set("")
+    maintenance_pin_frame.pack(expand=True)
+
+
+def verify_maintenance_pin():
+    if pin_var.get() == MAINTENANCE_PIN:
+        pin_error_var.set("")
+        pin_var.set("")
+        maintenance_pin_frame.pack_forget()
+        show_maintenance_settings()
+        status_var.set("Session State:\nMaintenance unlocked.")
+    else:
+        pin_error_var.set("Incorrect PIN. Please try again.")
+        pin_var.set("")
+
+
+def show_maintenance_settings():
+    maintenance_pin_frame.pack_forget()
+    maintenance_settings_frame.pack(expand=True)
+
+
+def show_change_password_pin():
+    settings_frame.pack_forget()
+    pin2_var.set("")
+    pin2_error_var.set("")
+    change_password_pin_frame.pack(expand=True)
+
+
+def verify_change_password_pin():
+    if pin2_var.get() == MAIN_PIN:
+        pin2_error_var.set("")
+        pin2_var.set("")
+        change_password_pin_frame.pack_forget()
+        show_change_password_settings()
+        status_var.set("Session State:\nPassword change authorised.")
+    else:
+        pin2_error_var.set("Incorrect PIN. Please try again.")
+        pin2_var.set("")
+
+
+def show_change_password_settings():
+    change_password_pin_frame.pack_forget()
+    change_password_settings_frame.pack(expand=True)
+
+
+def show_activate_alarm():
+    for f in [main_frame, main2_frame, pin_authentication, face_recognition]:
+        f.pack_forget()
+    activate_alarm_frame.pack(expand=True)
+
+
+def show_pin_authentication():
+    activate_alarm_frame.pack_forget()
+    main_pin_var.set("")
+    main_pin_error_var.set("")
+    pin_authentication.pack(expand=True)
+
+
+def verify_main_pin():
+    global State
+    if main_pin_var.get() == MAIN_PIN:
+        main_pin_error_var.set("")
+        main_pin_var.set("")
+        if State == "Disarmed":
+            State = "Armed"
+            status_var.set("Session State:\nAlarm Armed via PIN.")
+            show_main2()
+        else:
+            State = "Disarmed"
+            status_var.set("Session State:\nAlarm Disarmed via PIN.")
+            show_main()
+    else:
+        main_pin_error_var.set("Incorrect PIN. Please try again.")
+        main_pin_var.set("")
+
+
+def show_face_recognition_page():
+    """Show the face recognition page and start the camera."""
+    activate_alarm_frame.pack_forget()
+    face_recognition.pack(expand=True)
+    start_face_recognition()
+
+
+def hide_face_recognition_page():
+    """Go back from face recognition page, stopping the camera."""
+    stop_face_recognition()
+    face_recognition.pack_forget()
+    show_activate_alarm()
+
+
+# ── Root window ────────────────────────────
+root = tk.Tk()
+root.title("Group 29 GUI")
+root.configure(bg=colour_bg)
+root.geometry("1200x650")
+root.resizable(True, True)
+
+status_var = tk.StringVar(value="Session State:")
+
+# ── Main page ──────────────────────────────
+main_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(main_frame, text="Group 29 GUI", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(40, 30))
+tk.Button(main_frame, text="Activate Alarm", font=("Arial", button_size),
+          width=18, pady=8, command=show_activate_alarm).pack(pady=8)
+tk.Button(main_frame, text="Settings", font=("Arial", button_size),
+          width=18, pady=8, command=show_settings).pack(pady=8)
+tk.Label(main_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg="#C5C5C5").pack(pady=(20, 10))
+
+# ── Main2 page ─────────────────────────────
+main2_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(main2_frame, text="Group 29 GUI", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(40, 30))
+tk.Button(main2_frame, text="Deactivate Alarm", font=("Arial", button_size),
+          width=18, pady=8, command=show_activate_alarm).pack(pady=8)
+tk.Label(main2_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg="#C5C5C5").pack(pady=(20, 10))
+
+# ── Settings page ──────────────────────────
+settings_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(settings_frame, text="Settings", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 20))
+tk.Button(settings_frame, text="Maintenance", font=("Arial", button_size),
+          width=18, pady=7, command=show_maintenance_pin).pack(pady=6)
+tk.Button(settings_frame, text="Accessibility", font=("Arial", button_size),
+          width=18, pady=7, command=show_accessibility).pack(pady=6)
+tk.Button(settings_frame, text="Change password", font=("Arial", button_size),
+          width=18, pady=7, command=show_change_password_pin).pack(pady=6)
+tk.Button(settings_frame, text="Change face recognition", font=("Arial", button_size),
+          width=18, pady=7, command=show_face_settings).pack(pady=6)
+tk.Label(settings_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(16, 6))
+tk.Button(settings_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_main).pack(pady=(4, 20))
+
+# ── Accessibility page ─────────────────────
+accessibility_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(accessibility_frame, text="Accessibility", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 20))
+colour_btn = tk.Button(accessibility_frame, text="Switch to Light Mode",
+                       font=("Arial", button_size), width=20, pady=7, command=toggle_mode)
+colour_btn.pack(pady=6)
+size_btn = tk.Button(accessibility_frame, text="Increase Text Size",
+                     font=("Arial", button_size), width=20, pady=7, command=toggle_text_size)
+size_btn.pack(pady=6)
+delay_btn = tk.Button(accessibility_frame, text="Increase Delay to 1min",
+                      font=("Arial", button_size), width=20, pady=7, command=toggle_delay)
+delay_btn.pack(pady=6)
+tk.Label(accessibility_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(16, 6))
+tk.Button(accessibility_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_settings).pack(pady=(4, 20))
+
+# ── Face Settings page ─────────────────────
+face_settings_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(face_settings_frame, text="Face Settings", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 20))
+tk.Button(face_settings_frame, text="Add Face", font=("Arial", button_size),
+          width=18, pady=7, command=show_face_capture).pack(pady=6)
+tk.Button(face_settings_frame, text="Remove Face", font=("Arial", button_size),
+          width=18, pady=7, command=show_face_remove).pack(pady=6)
+tk.Label(face_settings_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(16, 6))
+tk.Button(face_settings_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_settings).pack(pady=(4, 20))
+
+# ── Face Capture page ──────────────────────
+face_capture_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(face_capture_frame, text="Face Capture", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(20, 10))
+
+tk.Label(face_capture_frame, text="Enter a name for this face:",
+         font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+
+capture_name_var = tk.StringVar()
+tk.Entry(face_capture_frame, textvariable=capture_name_var, font=("Arial", button_size),
+         bg="#FFFFFF", fg="#000000", insertbackground="#000000",
+         width=20, justify="center").pack(pady=6)
+
+tk.Label(face_capture_frame, text="By continuing you concent to having your face data stored and used for authentication purposes.",
+         font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+
+capture_name_error_var = tk.StringVar()
+tk.Label(face_capture_frame, textvariable=capture_name_error_var,
+         font=("Arial", status_size), bg=colour_bg, fg="#FF4444").pack(pady=(0, 4))
+
+# Camera preview label
+fc_camera_label = tk.Label(face_capture_frame, bg=colour_bg)
+fc_camera_label.pack(pady=4)
+
+fc_status_label = tk.Label(face_capture_frame, text="",
+                            font=("Arial", button_size), bg=colour_bg, fg="#C5C5C5")
+fc_status_label.pack(pady=(4, 4))
+
+tk.Button(face_capture_frame, text="Start Capture", font=("Arial", button_size),
+          width=18, pady=7, command=lambda: start_face_capture()).pack(pady=6)
+
+tk.Label(face_capture_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(4, 4))
+tk.Button(face_capture_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_face_settings).pack(pady=(4, 10))
+
+
+# ── Face Remove page ───────────────────────
+face_remove_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(face_remove_frame, text="Remove Face", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 10))
+tk.Label(face_remove_frame, text="Click a name to delete it",
+         font=("Arial", status_size), bg=colour_bg, fg="#C5C5C5").pack(pady=(0, 10))
+face_remove_scroll_frame = tk.Frame(face_remove_frame, bg=colour_bg)
+face_remove_scroll_frame.pack(pady=10)
+tk.Label(face_remove_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+tk.Button(face_remove_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_face_settings).pack(pady=(4, 20))
+
+# ── Maintenance PIN page ───────────────────
+maintenance_pin_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(maintenance_pin_frame, text="Authentication", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 10))
+tk.Label(maintenance_pin_frame, text="Enter Maintenance PIN:",
+         font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+pin_var = tk.StringVar()
+tk.Entry(maintenance_pin_frame, textvariable=pin_var, font=("Arial", button_size),
+         show="*", bg="#FFFFFF", fg="#000000", insertbackground="#000000",
+         width=16, justify="center").pack(pady=6)
+pin_error_var = tk.StringVar()
+tk.Label(maintenance_pin_frame, textvariable=pin_error_var, font=("Arial", status_size),
+         bg=colour_bg, fg="#FF4444").pack(pady=(0, 6))
+tk.Button(maintenance_pin_frame, text="Submit", font=("Arial", button_size),
+          width=14, pady=7, command=verify_maintenance_pin).pack(pady=6)
+tk.Label(maintenance_pin_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+tk.Button(maintenance_pin_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_settings).pack(pady=(4, 20))
+
+# ── Maintenance Settings page ──────────────
+maintenance_settings_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(maintenance_settings_frame, text="Maintenance Settings",
+         font=("Arial", title_size, "bold"), bg=colour_bg, fg=colour_text).pack(pady=(30, 20))
+tk.Button(maintenance_settings_frame, text="Test Buzzer", font=("Arial", button_size),
+          width=18, pady=7, command=lambda: send_command(Buzzer_test_message)).pack(pady=6)
+tk.Label(maintenance_settings_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(16, 6))
+tk.Button(maintenance_settings_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_settings).pack(pady=(4, 20))
+
+# ── Change PIN authentication page ─────────
+change_password_pin_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(change_password_pin_frame, text="Authentication", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 10))
+tk.Label(change_password_pin_frame, text="Enter Current PIN:",
+         font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+pin2_var = tk.StringVar()
+tk.Entry(change_password_pin_frame, textvariable=pin2_var, font=("Arial", button_size),
+         show="*", bg="#FFFFFF", fg="#000000", insertbackground="#000000",
+         width=16, justify="center").pack(pady=6)
+pin2_error_var = tk.StringVar()
+tk.Label(change_password_pin_frame, textvariable=pin2_error_var, font=("Arial", status_size),
+         bg=colour_bg, fg="#FF4444").pack(pady=(0, 6))
+tk.Button(change_password_pin_frame, text="Submit", font=("Arial", button_size),
+          width=14, pady=7, command=verify_change_password_pin).pack(pady=6)
+tk.Label(change_password_pin_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+tk.Button(change_password_pin_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_settings).pack(pady=(4, 20))
+
+# ── Change PIN settings page ───────────────
+change_password_settings_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(change_password_settings_frame, text="Change Password",
+         font=("Arial", title_size, "bold"), bg=colour_bg, fg=colour_text).pack(pady=(30, 10))
+tk.Label(change_password_settings_frame, text="Enter New PIN:",
+         font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+new_pin1_var = tk.StringVar()
+tk.Entry(change_password_settings_frame, textvariable=new_pin1_var,
+         font=("Arial", button_size), show="*", bg="#FFFFFF", fg="#000000",
+         insertbackground="#000000", width=16, justify="center").pack(pady=6)
+tk.Label(change_password_settings_frame, text="Confirm New PIN:",
+         font=("Arial", button_size), bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+new_pin2_var = tk.StringVar()
+tk.Entry(change_password_settings_frame, textvariable=new_pin2_var,
+         font=("Arial", button_size), show="*", bg="#FFFFFF", fg="#000000",
+         insertbackground="#000000", width=16, justify="center").pack(pady=6)
+tk.Label(change_password_settings_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+tk.Button(change_password_settings_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_settings).pack(pady=(4, 20))
+
+# ── Activate Alarm page ────────────────────
+activate_alarm_frame = tk.Frame(root, bg=colour_bg)
+tk.Label(activate_alarm_frame, text="Choose an Authentication Method",
+         font=("Arial", title_size, "bold"), bg=colour_bg, fg=colour_text).pack(pady=(30, 10))
+tk.Button(activate_alarm_frame, text="Pin Authentication", font=("Arial", button_size),
+          width=18, pady=7, command=show_pin_authentication).pack(pady=6)
+tk.Button(activate_alarm_frame, text="Face Recognition", font=("Arial", button_size),
+          width=18, pady=7, command=show_face_recognition_page).pack(pady=6)  # ← updated
+tk.Label(activate_alarm_frame, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+
+def go_back_from_activate():
+    if State == "Armed":
+        show_main2()
+    else:
+        show_main()
+tk.Button(activate_alarm_frame, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=go_back_from_activate).pack(pady=(4, 20))
+
+# ── Pin Authentication page ────────────────
+pin_authentication = tk.Frame(root, bg=colour_bg)
+tk.Label(pin_authentication, text="Pin Authentication", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(30, 10))
+tk.Label(pin_authentication, text="Enter PIN:", font=("Arial", button_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+main_pin_var = tk.StringVar()
+tk.Entry(pin_authentication, textvariable=main_pin_var, font=("Arial", button_size),
+         show="*", bg="#FFFFFF", fg="#000000", insertbackground="#000000",
+         width=16, justify="center").pack(pady=6)
+main_pin_error_var = tk.StringVar()
+tk.Label(pin_authentication, textvariable=main_pin_error_var, font=("Arial", status_size),
+         bg=colour_bg, fg="#FF4444").pack(pady=(0, 6))
+tk.Button(pin_authentication, text="Submit", font=("Arial", button_size),
+          width=14, pady=7, command=verify_main_pin).pack(pady=6)
+tk.Label(pin_authentication, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(10, 4))
+tk.Button(pin_authentication, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=show_activate_alarm).pack(pady=(4, 20))
+
+# ── Face Recognition page ──────────────────
+face_recognition = tk.Frame(root, bg=colour_bg)
+tk.Label(face_recognition, text="Face Recognition", font=("Arial", title_size, "bold"),
+         bg=colour_bg, fg=colour_text).pack(pady=(20, 10))
+
+# Camera feed label — frames are drawn here
+fr_camera_label = tk.Label(face_recognition, bg=colour_bg)
+fr_camera_label.pack(pady=6)
+
+fr_status_label = tk.Label(face_recognition, text="Starting camera...",
+                            font=("Arial", button_size), bg=colour_bg, fg="#C5C5C5")
+fr_status_label.pack(pady=(4, 4))
+
+tk.Label(face_recognition, textvariable=status_var, font=("Arial", status_size),
+         bg=colour_bg, fg=colour_text).pack(pady=(4, 4))
+tk.Button(face_recognition, text="← Back", font=("Arial", status_size),
+          width=10, pady=5, command=hide_face_recognition_page).pack(pady=(4, 10))
+
+# ── Start ──────────────────────────────────
+show_main()
+root.mainloop()
